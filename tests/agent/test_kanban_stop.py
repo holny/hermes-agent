@@ -160,3 +160,95 @@ def test_nudge_still_fires_for_non_terminal_kanban_tool(clear_kanban_env):
     # The nudge offers every worker exit, not just close-out; a card that must go
     # through review must never be steered to ``kanban_complete`` alone.
     assert "kanban_request_review" in nudge and "kanban_block" in nudge
+
+
+# ── Compression pruned the handoff evidence: the board is the authority (#165251) ──
+
+def _worker_board(tmp_path, monkeypatch, *, hand_off: bool) -> str:
+    """A temp board with this 'worker's claimed task; ``hand_off`` ends the run
+    with ``review_requested`` exactly as ``kanban_request_review`` does."""
+    import json as _json
+    from pathlib import Path as _Path
+
+    home = tmp_path / "kanban-home"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+    for key in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD",
+                "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_CLAIM_LOCK"):
+        monkeypatch.delenv(key, raising=False)
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="compression handoff", assignee="builder",
+                              workspace_kind="scratch")
+        assert kb.claim_task(conn, tid) is not None
+        run_id = kb.get_task(conn, tid).current_run_id
+        if hand_off:
+            ok, reason = kb.request_review(conn, tid, summary="implemented",
+                                           expected_run_id=run_id, with_reason=True)
+            assert ok, reason
+            assert kb.get_task(conn, tid).status == "review"
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+    return tid
+
+
+@pytest.mark.parametrize("handed_off,expect_nudge", [(True, False), (False, True)])
+def test_board_run_state_decides_the_nudge(clear_kanban_env, tmp_path, monkeypatch,
+                                           handed_off, expect_nudge):
+    """The live transcript is not the only handoff evidence: once this run's
+    outcome is durably terminal on the board, the guard must not nudge even
+    though ``messages`` shows no terminal call — and while the run still owns
+    the card, the nudge must keep firing."""
+    _worker_board(tmp_path, monkeypatch, hand_off=handed_off)
+    nudge = build_kanban_stop_nudge(messages=[])
+    assert (nudge is not None) is expect_nudge
+
+
+def test_compression_pruning_the_handoff_rows_keeps_the_guard_silent(clear_kanban_env,
+                                                                    tmp_path, monkeypatch):
+    """#165251 end to end: the compressor summarizes away the middle turn that
+    carried ``kanban_request_review``; the stop guard must read the board, not
+    the pruned transcript, and stay silent about an already-handed-off card."""
+    from agent.context_compressor import ContextCompressor
+
+    _worker_board(tmp_path, monkeypatch, hand_off=True)
+
+    messages: list[dict] = [{"role": "system", "content": "sys"}]
+
+    def _fill(tag: str, count: int) -> None:
+        for i in range(count):
+            messages.append({"role": "user", "content": f"{tag}{i} " + "z" * 900})
+            messages.append({"role": "assistant", "content": f"{tag} reply {i} " + "y" * 900})
+
+    _fill("before", 14)
+    messages.append({
+        "role": "assistant", "content": "",
+        "tool_calls": [{"id": "k1", "type": "function",
+                        "function": {"name": "kanban_request_review", "arguments": "{}"}}],
+    })
+    messages.append({"role": "tool", "name": "kanban_request_review",
+                     "tool_call_id": "k1", "content": "ok"})
+    # 80 rows ≈ 18K tokens after the handoff pair: far beyond the ~8K lean tail
+    # budget (0.20 × 40960), so the pair lands in the compressible middle.
+    _fill("after", 40)
+
+    compressor = ContextCompressor(
+        model="test-model", threshold_percent=0.75, protect_first_n=5, protect_last_n=20,
+        quiet_mode=True, config_context_length=40960, provider="test",
+    )
+    compressor._generate_summary = lambda *a, **k: "Summary of earlier turns."
+    compressed = compressor.compress(messages, current_tokens=100_000)
+
+    # The premise: no live row still carries the terminal call (an archive
+    # pointer inside the summary text may still name the tool — that is not
+    # evidence the guard can read).
+    assert session_called_kanban_terminal(compressed) is False
+    # The guard's promise: no false protocol-violation nudge for this worker.
+    assert build_kanban_stop_nudge(messages=compressed) is None

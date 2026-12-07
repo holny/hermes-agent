@@ -8,10 +8,13 @@ instead of exiting.
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Any, Iterable, Optional
 
 from agent.delegation_context import owned_kanban_task
+
+logger = logging.getLogger(__name__)
 
 
 # Every tool that ends this worker's responsibility for the card, not just the two that
@@ -61,6 +64,34 @@ def session_called_kanban_terminal(messages: Iterable[dict] | None) -> bool:
     return False
 
 
+def _board_shows_terminal_handoff() -> bool:
+    """The board's record of THIS run's outcome is already terminal (#165251).
+
+    Compression can summarize away the very rows that carried the terminal
+    handoff call, so the live transcript alone under-reports. ``goal_run_status``
+    binds the answer to this worker's run: a handed-off card (done / review /
+    changes_requested / blocked) suppresses the nudge; ``superseded`` and live
+    ``running`` do not. Any board read failure keeps the transcript-only
+    behavior."""
+    task_id = owned_kanban_task()
+    if not task_id:
+        return False
+    raw = (os.environ.get("HERMES_KANBAN_RUN_ID") or "").strip()
+    try:
+        run_id = int(raw) if raw else None
+    except ValueError:
+        run_id = None
+    try:
+        from hermes_cli import kanban_db as kb  # health: allow PLC0415 -- turn-end fallback; a module-top hermes_cli import would cycle
+        from hermes_cli import kanban_db_connect as kbc  # health: allow PLC0415 -- same cycle guard
+        with kbc.connect_closing() as conn:
+            status = kb.goal_run_status(conn, task_id, expected_run_id=run_id)
+    except Exception:
+        logger.debug("kanban stop-guard board handoff check failed", exc_info=True)
+        return False
+    return status in {"done", "review", "changes_requested", "blocked"}
+
+
 def build_kanban_stop_nudge(
     *,
     messages: Iterable[dict] | None = None,
@@ -69,11 +100,13 @@ def build_kanban_stop_nudge(
     task_id: Optional[str] = None,
 ) -> Optional[str]:
     """Synthetic follow-up when a kanban worker exits without a terminal tool; ``None`` when
-    the guard should not fire (not a kanban worker, already completed/blocked, budget exhausted)."""
+    the guard should not fire (not a kanban worker, already completed/blocked, budget
+    exhausted, or the board already records this run's terminal handoff)."""
     if (
         not kanban_stop_nudge_enabled()
         or attempts >= max_attempts
         or session_called_kanban_terminal(messages)
+        or _board_shows_terminal_handoff()
     ):
         return None
 
