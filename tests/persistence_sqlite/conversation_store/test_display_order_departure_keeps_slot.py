@@ -7,8 +7,9 @@ from persistence.sqlite.conversation._store.sessions import create_session
 
 
 def _slots(db, *row_ids):
+    placeholders = ",".join("?" * len(row_ids))
     rows = db._read_all(
-        "SELECT id, display_order FROM messages WHERE id IN (%s)" % ",".join("?" * len(row_ids)),
+        f"SELECT id, display_order FROM messages WHERE id IN ({placeholders})",
         list(row_ids),
     )
     return {row["id"]: row["display_order"] for row in rows}
